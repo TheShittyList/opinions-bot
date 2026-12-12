@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
@@ -32,6 +33,9 @@ bot = commands.Bot(command_prefix='/', intents=intents)
 db = None
 scan_lock = asyncio.Lock()
 summary_lock = asyncio.Lock()
+pin_fetch_lock = asyncio.Lock()
+last_pin_fetch = 0.0
+summary_update_task = None
 scan_task = None
 
 PATTERNS = {
@@ -104,9 +108,28 @@ async def get_summary_message(channel):
     return list(reversed(messages))
 
 
+async def fetch_thread_pins(thread):
+    """Serialize and space pin requests; never immediately retry a failed request."""
+    global last_pin_fetch
+    async with pin_fetch_lock:
+        delay = 1.5 - (time.monotonic() - last_pin_fetch)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        try:
+            messages = []
+            async for msg in thread.pins():
+                messages.append(msg)
+            return messages
+        finally:
+            # Count failed requests too, so an HTTP 429 is not followed by an
+            # immediate request to another thread.
+            last_pin_fetch = time.monotonic()
+
+
 async def count_pins(thread):
     counts = dict.fromkeys(PATTERNS, 0)
-    async for msg in thread.pins():
+    messages = await fetch_thread_pins(thread)
+    for msg in messages:
         content = (msg.content or '').lower()
         for key, pattern in PATTERNS.items():
             counts[key] += len(pattern.findall(content))
@@ -150,6 +173,27 @@ async def update_summary():
             await old.delete()
 
 
+async def delayed_summary_update():
+    """Coalesce bursts of thread/pin events into one summary refresh."""
+    await asyncio.sleep(3)
+    try:
+        await update_summary()
+    except discord.HTTPException as exc:
+        if exc.status == 429:
+            logger.error('Summary refresh stopped because Discord/Cloudflare returned HTTP 429.')
+        else:
+            logger.exception('Summary refresh failed with an HTTP error')
+    except Exception:
+        logger.exception('Summary refresh failed')
+
+
+def request_summary_update():
+    """Schedule at most one event-driven summary refresh at a time."""
+    global summary_update_task
+    if summary_update_task is None or summary_update_task.done():
+        summary_update_task = asyncio.create_task(delayed_summary_update())
+
+
 async def init_db():
     global db
     if not DATABASE_URL:
@@ -175,9 +219,10 @@ async def init_db():
 
 async def record_pins(thread):
     """Insert only; never delete old records after unpinning or archiving."""
+    messages = await fetch_thread_pins(thread)
     inserted = 0
     async with db.acquire() as conn:
-        async for msg in thread.pins():
+        for msg in messages:
             kinds = categories(msg.content)
             if not kinds or msg.author.bot:
                 continue
@@ -217,9 +262,18 @@ async def scan_all():
                 try:
                     inserted += await record_pins(thread)
                     scanned += 1
-                except (discord.Forbidden, discord.HTTPException):
+                except discord.Forbidden:
                     failed += 1
-                    logger.warning('Could not scan thread %s', thread.id)
+                    logger.warning('Missing permission to scan thread %s', thread.id)
+                except discord.HTTPException as exc:
+                    if exc.status == 429:
+                        logger.error(
+                            'Discord/Cloudflare rate limit encountered during scan; '
+                            'aborting the scan immediately to avoid additional requests.'
+                        )
+                        raise
+                    failed += 1
+                    logger.warning('HTTP error scanning thread %s: %s', thread.id, exc)
                 if (scanned + failed) % 50 == 0:
                     logger.info('Scan progress: %s threads scanned, %s new opinions, %s inaccessible',
                                 scanned, inserted, failed)
@@ -232,6 +286,11 @@ async def scan_all():
 async def periodic_scan():
     try:
         await scan_all()
+    except discord.HTTPException as exc:
+        if exc.status == 429:
+            logger.error('Periodic scan stopped because Discord/Cloudflare returned HTTP 429.')
+        else:
+            logger.exception('Periodic leaderboard scan failed with an HTTP error')
     except Exception:
         logger.exception('Periodic leaderboard scan failed')
 
@@ -389,31 +448,46 @@ async def on_guild_channel_pins_update(channel, last_pin):
         try:
             await record_pins(channel)
             if is_regular_thread(channel):
-                await update_summary()
+                request_summary_update()
+        except discord.HTTPException as exc:
+            if exc.status == 429:
+                logger.error('Pin update skipped because Discord/Cloudflare returned HTTP 429.')
+            else:
+                logger.exception('Pin update failed with an HTTP error')
         except Exception:
             logger.exception('Pin update failed')
 
 
 @bot.event
 async def on_thread_create(thread):
-    if is_tsl_thread(thread):
-        await record_pins(thread)
-        if is_regular_thread(thread):
-            await update_summary()
+    if is_regular_thread(thread):
+        try:
+            request_summary_update()
+        except discord.HTTPException as exc:
+            logger.warning('Could not refresh summary after thread creation: %s', exc)
+        except Exception:
+            logger.exception('Thread creation summary update failed')
 
 
 @bot.event
 async def on_thread_update(before, after):
-    if is_tsl_thread(after):
-        await record_pins(after)
-        if is_regular_thread(after):
-            await update_summary()
+    if not is_regular_thread(after):
+        return
+    # Thread updates include title/tag changes. Only archive/lock changes affect
+    # which threads belong in the active summary; pin changes have their own event.
+    if before.archived != after.archived or before.locked != after.locked:
+        try:
+            request_summary_update()
+        except discord.HTTPException as exc:
+            logger.warning('Could not refresh summary after thread update: %s', exc)
+        except Exception:
+            logger.exception('Thread update summary failed')
 
 
 @bot.event
 async def on_guild_channel_delete(channel):
     if is_regular_thread(channel):
-        await update_summary()
+        request_summary_update()
 
 
 @bot.tree.command(name='refresh', description='Refresh the TSL summary')
